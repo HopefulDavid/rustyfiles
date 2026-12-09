@@ -56,11 +56,13 @@ pub fn startup() {
 /// with Windows, and the Open/Save dialog DLL (a per-build copy).
 fn after_install_or_update() {
     let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else { return };
-    if rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) {
+    let s = crate::settings::Settings::load_readonly().unwrap_or_default();
+    // The preset uses the stable launch path and only owns the folder verbs or the Run value it created.
+    if !s.explorer_setup_changes.owns_folders() && rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) {
         let _ = rf_win::default_fm::enable(&me.display().to_string(), rf_win::default_fm::CLASSES);
     }
     // the start at sign-in written by an older version opened a window: it starts in the background now
-    if rf_win::dialogs::starts_with_windows() {
+    if !s.explorer_setup_changes.owns_startup() && rf_win::dialogs::starts_with_windows() {
         let _ = rf_win::dialogs::set_start_with_windows(&me, true);
     }
     if rf_win::dialogs::starts_with_windows_as("DirectLook") {
@@ -68,7 +70,7 @@ fn after_install_or_update() {
     }
     let _ = crate::dialog_registration(crate::DialogReg::Follow);
     // the icon the user chose for rustyfiles' shortcuts (the update wrote them with the default)
-    if let Some(icon) = crate::settings::Settings::load().app_icon {
+    if let Some(icon) = s.app_icon {
         rf_win::shell::ensure_com();
         rf_win::app_icon::apply(Some(&icon));
     }
@@ -84,8 +86,9 @@ fn dialogs_on_by_default() {
 
 /// Everything rustyfiles changed in Windows goes back (settings in %APPDATA% stay).
 fn before_uninstall() {
+    let preset = crate::explorer_setup::Changes::undo_for_uninstall();
     let classes = rf_win::default_fm::CLASSES;
-    if rf_win::default_fm::is_enabled(classes) {
+    if !preset.owns_folders() && rf_win::default_fm::is_enabled(classes) {
         let _ = rf_win::default_fm::disable(classes);
     }
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
@@ -96,7 +99,9 @@ fn before_uninstall() {
     }
     let none = Path::new("");
     let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", none, &[], false);
-    let _ = rf_win::dialogs::set_start_with_windows(none, false);
+    if !preset.owns_startup() {
+        let _ = rf_win::dialogs::set_start_with_windows(none, false);
+    }
     // Explorer's auto-hide, if the Dock turned it on, back to the user's own value
     if let Some(dir) = crate::settings::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
         rf_win::taskbar_autohide::release(&dir);
@@ -578,75 +583,24 @@ pub fn donate_answered(s: &mut crate::settings::Settings, donated: bool) {
     s.donate_seen = s.donate_seen.saturating_add(1);
 }
 
-/// Counted at each start of the app (not for test copies or a dialog-only start). The very first start of a new install also
-/// makes rustyfiles the file manager (`first_start_defaults`).
+/// Counts each start of the app, except test copies and dialog-only starts.
 pub fn count_start(cx: &mut gpui_kit::App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
     let now = chrono::Utc::now().timestamp_millis();
-    let first = cx.global::<crate::settings::Settings>().first_start_ms == 0;
     crate::settings::update(cx, |s| {
         if s.first_start_ms == 0 {
             s.first_start_ms = now;
         }
         s.starts = s.starts.saturating_add(1);
     });
-    if first {
-        first_start_defaults(cx);
-    }
 }
 
-/// Whether the first start takes over folders: not for a portable copy (it leaves the registry alone) and not when another file
-/// manager already opens folders for this user (taking that over would be a surprise; Quick setup offers it instead).
-fn takes_over_at_first_start(portable: bool, other_handler: bool) -> bool {
-    !portable && !other_handler
-}
-
-/// A new install opens folders in rustyfiles from the start (the user, 2026-12-07: "otherwise why would they download it"):
-/// the default file manager (Win+E, folders on the desktop, other programs' "Show in folder") and the catch of the Explorer windows
-/// other programs open, which closes the gap the registration leaves. Existing installs keep what they chose; Quick setup on Home
-/// offers it. Both are undone by their switches in Settings and by uninstalling.
-fn first_start_defaults(cx: &mut gpui_kit::App) {
-    let portable = rf_win::portable::data_dir().is_some();
-    cx.spawn(async move |cx| {
-        let taken = cx
-            .background_executor()
-            .spawn(async move {
-                let classes = rf_win::default_fm::CLASSES;
-                let other = rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
-                if !takes_over_at_first_start(portable, other) {
-                    return false;
-                }
-                let Ok(exe) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else { return false };
-                if let Err(e) = rf_win::default_fm::enable(&exe.display().to_string(), classes) {
-                    log::warn!("first start: default file manager: {e:#}");
-                    return false;
-                }
-                let on = rf_win::default_fm::is_enabled(classes);
-                crate::DEFAULT_FM.store(on, std::sync::atomic::Ordering::Relaxed);
-                on
-            })
-            .await;
-        if taken {
-            log::warn!("first start: rustyfiles is the file manager");
-            let _ = cx.update(|cx| crate::settings::update(cx, |s| s.catch_explorer_windows = true));
-        }
-    })
-    .detach();
-}
 
 #[cfg(test)]
 mod tests {
-    use super::{DAY_MS, donate_answered, donate_due, is_beta, star_due, takes_betas, takes_over_at_first_start, within};
-
-    /// A new install takes over folders, unless it is a portable copy or another file manager opens them already.
-    #[test]
-    fn the_first_start_takes_over_folders_only_when_nothing_else_does() {
-        assert!(takes_over_at_first_start(false, false));
-        assert!(!takes_over_at_first_start(true, false), "a portable copy leaves the registry alone");
-        assert!(!takes_over_at_first_start(false, true), "another file manager is kept");
-    }
+    use super::{DAY_MS, donate_answered, donate_due, is_beta, star_due, takes_betas, within};
     use std::time::Duration;
 
     /// Manual, needs the network: the update source's TLS setup (vendor/velopack: Windows' certificate store, issue 121) reaches
