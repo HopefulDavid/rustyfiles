@@ -682,6 +682,23 @@ mod tests {
     }
 
     #[test]
+    fn quick_setup_undo_does_not_remove_first_start_registration() {
+        let root = QuickTestRoot::new("first-start");
+        enable(QUICK_TEST_EXE, &root.0).unwrap();
+
+        let (owned, result) = root.setup(0, false);
+        result.unwrap();
+        assert_eq!(owned, 0, "Quick setup does not own the first-start registration");
+        root.setup(owned, true).1.unwrap();
+
+        for (sub, command) in FileManagerCommands::new(QUICK_TEST_EXE).entries() {
+            let key = root.key(sub);
+            assert_eq!(key.get_string("").unwrap(), command);
+            assert_eq!(key.get_string("DelegateExecute").unwrap(), "");
+        }
+    }
+
+    #[test]
     fn quick_setup_does_not_replace_or_undo_external_edits() {
         let root = QuickTestRoot::new("external");
         let spec = FileManagerCommands::new(QUICK_TEST_EXE);
